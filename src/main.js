@@ -1,7 +1,7 @@
 import './styles.css';
 import * as pdfjsLib from 'pdfjs-dist';
 import { TextLayer } from 'pdfjs-dist';
-import { classifyVoiceCommand, normalizeWords, splitTextIntoSegments, textForSpeech } from './dictation-core.js';
+import { classifyVoiceCommand, mapRenderedWords, normalizeWords, splitTextIntoSegments, splitTextIntoSentences, textForSpeech } from './dictation-core.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   'pdfjs-dist/build/pdf.worker.min.mjs',
@@ -22,8 +22,12 @@ document.querySelector('#app').innerHTML = `
   </header>
   <main class="workspace">
     <aside class="sidebar">
+      <div class="mode-switch" role="group" aria-label="Playback mode">
+        <button id="dictateMode" class="mode-button active" aria-pressed="true">Dictate</button>
+        <button id="listenMode" class="mode-button" aria-pressed="false">Listen</button>
+      </div>
       <section class="control-section">
-        <div class="section-heading"><span>Dictation</span><span class="status-badge" id="statusBadge">Ready</span></div>
+        <div class="section-heading"><span id="modeTitle">Dictation</span><span class="status-badge" id="statusBadge">Ready</span></div>
         <button class="primary-button" id="startButton" disabled>
           <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg><span>Start dictating</span>
         </button>
@@ -38,7 +42,7 @@ document.querySelector('#app').innerHTML = `
         <div class="progress-label"><span>Progress</span><span id="progressText">0 / 0</span></div>
         <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
         <div class="word-control">
-          <label for="wordCountRange">Words per section</label>
+          <label for="wordCountRange" id="wordCountLabel">Words per section</label>
           <div class="word-control-row">
             <input type="range" id="wordCountRange" min="1" max="20" value="6" />
             <input type="number" id="wordCountValue" min="1" max="20" value="6" aria-label="Words per section" />
@@ -85,15 +89,21 @@ document.querySelector('#app').innerHTML = `
   </main>
   <div class="toast" id="toast" role="status"></div>
   <div class="modal-backdrop" id="modal" hidden>
-    <div class="modal"><button class="modal-close" id="modalClose" aria-label="Close">×</button><h2>How Dictator works</h2><ol><li>Upload a PDF document.</li><li>Choose the section size, voice, and reading speed.</li><li>Press Start or say “next” to dictate.</li><li>Use the arrow keys or buttons to move sections.</li></ol><div class="shortcut-list"><span><kbd>←</kbd> Previous</span><span><kbd>→</kbd> Next</span><span><kbd>R</kbd> Repeat</span><span><kbd>Space</kbd> Pause</span></div></div>
+    <div class="modal"><button class="modal-close" id="modalClose" aria-label="Close">×</button><h2>How Dictator works</h2><ol><li>Upload a PDF document.</li><li>Choose Dictate for hand-paced writing or Listen to read continuously.</li><li>Adjust section size, voice, and speed to suit you.</li><li>Use the controls or keyboard to move around.</li></ol><div class="shortcut-list"><span><kbd>←</kbd> Previous</span><span><kbd>→</kbd> Next</span><span><kbd>R</kbd> Repeat</span><span><kbd>Space</kbd> Pause</span></div></div>
   </div>
 `;
 
-const el = Object.fromEntries(['fileInput','dropZone','pages','documentName','startButton','previousButton','repeatButton','nextButton','pauseButton','voiceButton','voiceTitle','voiceHint','progressText','progressFill','statusBadge','zoomLabel','toast','wordCountRange','wordCountValue','speedRange','speedValue','resumeSection','resumeButton','voiceSelect'].map(id => [id, document.querySelector('#'+id)]));
+const el = Object.fromEntries(['fileInput','dropZone','viewer','pages','documentName','startButton','previousButton','repeatButton','nextButton','pauseButton','voiceButton','voiceTitle','voiceHint','progressText','progressFill','statusBadge','zoomLabel','toast','wordCountRange','wordCountValue','speedRange','speedValue','resumeSection','resumeButton','voiceSelect','dictateMode','listenMode','modeTitle','wordCountLabel'].map(id => [id, document.querySelector('#'+id)]));
 
 let pdfDoc = null, segments = [], currentIndex = -1, zoom = 1, pageRecords = [], recognition = null, listening = false, extractedText = '';
+let playbackMode = 'dictate';
 let playbackPaused = false;
 let readingRate = 0.9;
+let speechRunId = 0;
+let renderObserver = null;
+let visiblePageNumber = 1;
+let layoutGeneration = 0;
+const highlightedSpans = new Set();
 
 const savedReadingRate = Number(localStorage.getItem('dictatorReadingRate'));
 if (Number.isFinite(savedReadingRate) && savedReadingRate >= 0.5 && savedReadingRate <= 1.5) {
@@ -115,8 +125,24 @@ function splitIntoSegments(text, wordsPerSection = 6) {
 
 async function loadPdf(file) {
   if (!file || file.type !== 'application/pdf') return toast('Please choose a PDF file');
+  renderObserver?.disconnect();
+  pageRecords.forEach(record => record.renderTask?.cancel());
+  clearHighlights();
+  layoutGeneration++;
+  speechRunId++;
+  window.speechSynthesis.cancel();
+  pageRecords = [];
+  segments = [];
+  extractedText = '';
+  currentIndex = -1;
   el.documentName.textContent = file.name;
   el.statusBadge.textContent = 'Loading';
+  el.startButton.disabled = true;
+  el.previousButton.disabled = true;
+  el.repeatButton.disabled = true;
+  el.nextButton.disabled = true;
+  el.pauseButton.disabled = true;
+  el.resumeButton.disabled = true;
   el.pages.innerHTML = '<div class="loading">Loading document…</div>';
   el.dropZone.classList.add('hidden');
   try {
@@ -124,9 +150,11 @@ async function loadPdf(file) {
     pageRecords = [];
     segments = [];
     currentIndex = -1;
-    await renderAllPages();
-    extractedText = pageRecords.map(page => page.items.map(item => item.str).join(' ')).join(' ');
-    segments = splitIntoSegments(extractedText, Number(el.wordCountValue.value));
+    await preparePages();
+    extractedText = pageRecords.map(page => page.items
+      .map(item => typeof item.str === 'string' ? item.str : '')
+      .join(' ')).join(' ');
+    rebuildSegments();
     if (!segments.length) throw new Error('No readable text found in this PDF');
     [el.startButton, el.previousButton, el.repeatButton, el.nextButton, el.voiceButton].forEach(button => button.disabled = false);
     el.pauseButton.disabled = false;
@@ -135,6 +163,8 @@ async function loadPdf(file) {
     el.resumeSection.value = '1';
     el.statusBadge.textContent = 'Ready';
     updateProgress();
+    await renderPage(pageRecords[0]);
+    highlightCurrentSegment(false);
     toast(`${pdfDoc.numPages} pages ready`);
   } catch (error) {
     console.error(error);
@@ -143,109 +173,259 @@ async function loadPdf(file) {
   }
 }
 
-async function renderAllPages() {
-  el.pages.innerHTML = '';
+function pageScale(baseViewport) {
+  const width = Math.max(240, Math.min(780, el.viewer.clientWidth - 48));
+  return Math.min(width / baseViewport.width, 1.45) * zoom;
+}
+
+function createPageShell(record) {
+  const pageWrap = document.createElement('div');
+  pageWrap.className = 'pdf-page';
+  pageWrap.dataset.page = String(record.pageNumber);
+  pageWrap.style.width = `${record.viewport.width}px`;
+  pageWrap.style.height = `${record.viewport.height}px`;
+  record.element = pageWrap;
+  return pageWrap;
+}
+
+async function preparePages() {
+  renderObserver?.disconnect();
+  layoutGeneration++;
+  el.pages.replaceChildren();
   pageRecords = [];
+  let wordIndex = 0;
+
   for (let pageNumber = 1; pageNumber <= pdfDoc.numPages; pageNumber++) {
     const page = await pdfDoc.getPage(pageNumber);
-    const base = page.getViewport({ scale: 1 });
-    const viewport = page.getViewport({ scale: Math.min((720 * zoom) / base.width, 1.45) * zoom });
-    const pageWrap = document.createElement('div');
-    pageWrap.className = 'pdf-page';
-    pageWrap.dataset.page = pageNumber;
-    pageWrap.style.width = `${viewport.width}px`;
-    pageWrap.style.height = `${viewport.height}px`;
+    const textContent = await page.getTextContent();
+    const baseViewport = page.getViewport({ scale: 1 });
+    const viewport = page.getViewport({ scale: pageScale(baseViewport) });
+    const record = {
+      pageNumber,
+      page,
+      items: textContent.items,
+      textContent,
+      viewport,
+      baseViewport,
+      rendered: false,
+      rendering: null,
+      wordStart: wordIndex,
+      wordEntries: [],
+      expectedWords: [],
+    };
+
+    textContent.items.forEach(item => {
+      if (typeof item.str !== 'string' || !item.str) return;
+      for (const match of item.str.matchAll(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu)) {
+        record.expectedWords.push(match[0].toLowerCase());
+        wordIndex++;
+      }
+    });
+
+    record.wordEnd = wordIndex;
+    pageRecords.push(record);
+    el.pages.append(createPageShell(record));
+  }
+
+  renderObserver = new IntersectionObserver(entries => {
+    entries.forEach(entry => {
+      if (!entry.isIntersecting) return;
+      const record = pageRecords[Number(entry.target.dataset.page) - 1];
+      visiblePageNumber = record.pageNumber;
+      renderObserver.unobserve(entry.target);
+      renderPage(record).catch(error => {
+        console.error(error);
+        toast(`Could not render page ${record.pageNumber}`);
+      });
+    });
+  }, { root: el.viewer, rootMargin: '700px 0px', threshold: 0 });
+
+  pageRecords.forEach(record => renderObserver.observe(record.element));
+}
+
+async function renderPage(record) {
+  if (record.rendered) return;
+  if (record.rendering) return record.rendering;
+
+  const generation = layoutGeneration;
+  record.renderGeneration = generation;
+  record.rendering = (async () => {
     const canvas = document.createElement('canvas');
     const context = canvas.getContext('2d');
-    const outputScale = window.devicePixelRatio || 1;
-    canvas.width = Math.floor(viewport.width * outputScale);
-    canvas.height = Math.floor(viewport.height * outputScale);
-    canvas.style.width = `${viewport.width}px`;
-    canvas.style.height = `${viewport.height}px`;
+    const outputScale = Math.min(window.devicePixelRatio || 1, 1.5);
+    canvas.width = Math.floor(record.viewport.width * outputScale);
+    canvas.height = Math.floor(record.viewport.height * outputScale);
+    canvas.style.width = `${record.viewport.width}px`;
+    canvas.style.height = `${record.viewport.height}px`;
+
     const textLayer = document.createElement('div');
     textLayer.className = 'textLayer';
-    textLayer.style.width = `${viewport.width}px`;
-    textLayer.style.height = `${viewport.height}px`;
-    pageWrap.append(canvas, textLayer);
-    el.pages.appendChild(pageWrap);
-    await page.render({ canvasContext: context, canvas, viewport, transform: outputScale !== 1 ? [outputScale,0,0,outputScale,0,0] : null }).promise;
-    const textContent = await page.getTextContent();
-    await new TextLayer({ textContentSource: textContent, container: textLayer, viewport }).render();
-    pageRecords.push({ pageNumber, items: textContent.items });
+    textLayer.style.width = `${record.viewport.width}px`;
+    textLayer.style.height = `${record.viewport.height}px`;
+
+    record.element.replaceChildren(canvas, textLayer);
+    const renderTask = record.page.render({
+      canvasContext: context,
+      canvas,
+      viewport: record.viewport,
+      transform: outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : null,
+    });
+    record.renderTask = renderTask;
+    await renderTask.promise;
+    if (generation !== layoutGeneration) return;
+    await new TextLayer({
+      textContentSource: record.textContent,
+      container: textLayer,
+      viewport: record.viewport,
+    }).render();
+    if (generation !== layoutGeneration) return;
+    record.textLayer = textLayer;
+    const textSpans = Array.from(textLayer.querySelectorAll('span'));
+    const mapping = mapRenderedWords(
+      record.expectedWords,
+      textSpans.map(span => span.textContent),
+    );
+    record.highlightable = mapping.matches;
+    record.wordEntries = mapping.entries.map((entry, index) => ({
+      ...entry,
+      wordIndex: record.wordStart + index,
+      span: textSpans[entry.spanIndex],
+    }));
+    if (!record.highlightable) {
+      console.warn(`PDF rendered text does not match extracted text on page ${record.pageNumber}`);
+      toast(`Text/highlight mismatch on PDF page ${record.pageNumber}; skipping its highlight`);
+    }
+    record.rendered = true;
+    applyHighlightToPage(record);
+    releaseDistantPages();
+  })();
+
+  const renderPromise = record.rendering;
+  try {
+    await renderPromise;
+  } catch (error) {
+    if (error.name !== 'RenderingCancelledException') throw error;
+  } finally {
+    if (record.renderGeneration === generation) {
+      record.rendering = null;
+      record.renderTask = null;
+    }
   }
 }
 
-function highlightCurrentSegment() {
-  document.querySelectorAll('.textLayer span').forEach(span => {
-    span.classList.remove('active-word');
-    if (span.dataset.originalText != null) span.textContent = span.dataset.originalText;
+function releaseDistantPages() {
+  pageRecords.forEach(record => {
+    if (!record.rendered || Math.abs(record.pageNumber - visiblePageNumber) <= 5) return;
+    record.textLayer?.querySelectorAll('span.active-word').forEach(span => {
+      highlightedSpans.delete(span);
+    });
+    record.element.replaceChildren();
+    record.textLayer = null;
+    record.rendered = false;
+    renderObserver?.observe(record.element);
   });
+}
+
+function rebuildSegments() {
+  segments = playbackMode === 'listen'
+    ? splitTextIntoSentences(extractedText)
+    : splitIntoSegments(extractedText, Number(el.wordCountValue.value));
+  let wordIndex = 0;
+  segments.forEach(segment => {
+    segment.startWord = wordIndex;
+    wordIndex += segment.words.length;
+    segment.endWord = wordIndex;
+  });
+  currentIndex = -1;
+}
+
+async function rebuildPageLayouts() {
+  renderObserver?.disconnect();
+  clearHighlights();
+  layoutGeneration++;
+  for (const record of pageRecords) {
+    record.renderTask?.cancel();
+    record.renderTask = null;
+    record.viewport = record.page.getViewport({ scale: pageScale(record.baseViewport) });
+    record.rendered = false;
+    record.rendering = null;
+    record.textLayer = null;
+    record.element = createPageShell(record);
+  }
+  el.pages.replaceChildren(...pageRecords.map(record => record.element));
+  renderObserver = new IntersectionObserver(entries => {
+    entries.forEach(entry => {
+      if (!entry.isIntersecting) return;
+      const record = pageRecords[Number(entry.target.dataset.page) - 1];
+      visiblePageNumber = record.pageNumber;
+      renderObserver.unobserve(entry.target);
+      renderPage(record).catch(error => {
+        console.error(error);
+        toast(`Could not render page ${record.pageNumber}`);
+      });
+    });
+  }, { root: el.viewer, rootMargin: '700px 0px', threshold: 0 });
+  pageRecords.forEach(record => renderObserver.observe(record.element));
+  if (currentIndex >= 0) highlightCurrentSegment();
+  else await renderPage(pageRecords[0]);
+}
+
+function clearHighlights() {
+  highlightedSpans.forEach(span => {
+    span.classList.remove('active-word');
+    span.textContent = span.dataset.originalText;
+  });
+  highlightedSpans.clear();
+}
+
+function applyHighlightToPage(record) {
+  if (!record.rendered || !record.highlightable || currentIndex < 0 || !segments[currentIndex]) return;
+  const segment = segments[currentIndex];
+  const entriesBySpan = new Map();
+
+  record.wordEntries.forEach(entry => {
+    if (entry.wordIndex < segment.startWord || entry.wordIndex >= segment.endWord) return;
+    const span = entry.span;
+    if (!span) return;
+    if (span.dataset.originalText == null) span.dataset.originalText = span.textContent;
+    if (!entriesBySpan.has(span)) entriesBySpan.set(span, []);
+    entriesBySpan.get(span).push(entry);
+  });
+
+  entriesBySpan.forEach((entries, span) => {
+    span.classList.add('active-word');
+    highlightedSpans.add(span);
+    const original = span.dataset.originalText;
+    const fragment = document.createDocumentFragment();
+    let cursor = 0;
+    entries.forEach(entry => {
+      fragment.append(document.createTextNode(original.slice(cursor, entry.start)));
+      const mark = document.createElement('mark');
+      mark.className = 'dictation-highlight';
+      mark.textContent = original.slice(entry.start, entry.end);
+      fragment.append(mark);
+      cursor = entry.end;
+    });
+    fragment.append(document.createTextNode(original.slice(cursor)));
+    span.replaceChildren(fragment);
+  });
+}
+
+async function highlightCurrentSegment(scroll = true) {
+  clearHighlights();
   if (currentIndex < 0 || !segments[currentIndex]) return;
 
   const segment = segments[currentIndex];
-  const spans = Array.from(document.querySelectorAll('.textLayer span'));
-  const flattened = [];
+  const targetPage = pageRecords.find(record =>
+    segment.startWord >= record.wordStart && segment.startWord < record.wordEnd
+  ) || pageRecords.at(-1);
+  if (!targetPage) return;
 
-  spans.forEach(span => {
-    if (span.dataset.originalText == null) span.dataset.originalText = span.textContent;
-    const original = span.dataset.originalText;
-    const matches = original.matchAll(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu);
-    for (const match of matches) {
-      flattened.push({
-        word: match[0].toLowerCase(),
-        span,
-        start: match.index,
-        end: match.index + match[0].length,
-      });
-    }
-  });
-
-  let searchFrom = 0;
-  if (currentIndex > 0) {
-    const previous = segments[currentIndex - 1];
-    if (previous.matchEnd != null) searchFrom = previous.matchEnd;
-  }
-
-  let matchedStart = -1;
-  let matchedEnd = -1;
-  for (let i = searchFrom; i <= flattened.length - segment.words.length; i++) {
-    const candidate = flattened.slice(i, i + segment.words.length).map(entry => entry.word);
-    if (candidate.every((word, index) => word === segment.words[index])) {
-      matchedStart = i;
-      matchedEnd = i + segment.words.length;
-      break;
-    }
-  }
-
-  if (matchedStart >= 0) {
-    segment.matchStart = matchedStart;
-    segment.matchEnd = matchedEnd;
-    const matchedEntries = flattened.slice(matchedStart, matchedEnd);
-    const entriesBySpan = new Map();
-    matchedEntries.forEach(entry => {
-      if (!entriesBySpan.has(entry.span)) entriesBySpan.set(entry.span, []);
-      entriesBySpan.get(entry.span).push(entry);
-    });
-    entriesBySpan.forEach((entries, span) => {
-      span.classList.add('active-word');
-      const original = span.dataset.originalText;
-      const fragment = document.createDocumentFragment();
-      let cursor = 0;
-      entries.sort((a, b) => a.start - b.start).forEach(entry => {
-        fragment.append(document.createTextNode(original.slice(cursor, entry.start)));
-        const mark = document.createElement('mark');
-        mark.className = 'dictation-highlight';
-        mark.textContent = original.slice(entry.start, entry.end);
-        fragment.append(mark);
-        cursor = entry.end;
-      });
-      fragment.append(document.createTextNode(original.slice(cursor)));
-      span.replaceChildren(fragment);
-    });
-  }
-
-  const activePage = document.querySelector('.textLayer span.active-word')?.closest('.pdf-page');
-  activePage?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  visiblePageNumber = targetPage.pageNumber;
+  if (scroll) targetPage.element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  await renderPage(targetPage);
+  if (segments[currentIndex] !== segment) return;
+  pageRecords.forEach(applyHighlightToPage);
 }
 
 function updateProgress() {
@@ -257,32 +437,50 @@ function updateProgress() {
   el.resumeSection.disabled = !segments.length;
   el.resumeButton.disabled = !segments.length;
   if (segments.length) el.resumeSection.max = String(segments.length);
-  el.startButton.querySelector('span').textContent = currentIndex >= 0 ? 'Restart dictation' : 'Start dictating';
+  el.startButton.querySelector('span').textContent = playbackMode === 'listen'
+    ? (currentIndex >= 0 ? 'Restart listening' : 'Listen to document')
+    : (currentIndex >= 0 ? 'Restart dictation' : 'Start dictating');
 }
 
-function speakCurrent() {
+async function speakCurrent() {
   if (currentIndex < 0 || currentIndex >= segments.length) return;
   window.speechSynthesis.cancel();
+  const runId = ++speechRunId;
+  const segment = segments[currentIndex];
   playbackPaused = false;
   updatePauseButton();
-  const utterance = new SpeechSynthesisUtterance(textForSpeech(segments[currentIndex].text));
+  await highlightCurrentSegment();
+  if (runId !== speechRunId || segments[currentIndex] !== segment) return;
+
+  const spokenText = playbackMode === 'dictate' ? textForSpeech(segment.text) : segment.text;
+  const utterance = new SpeechSynthesisUtterance(spokenText);
   utterance.rate = readingRate;
   const selectedVoice = window.speechSynthesis
     .getVoices()
     .find(voice => voice.voiceURI === el.voiceSelect.value);
   if (selectedVoice) utterance.voice = selectedVoice;
-  utterance.onstart = () => el.statusBadge.textContent = 'Speaking';
-  utterance.onend = () => el.statusBadge.textContent = listening ? 'Listening' : 'Dictating';
+  utterance.onstart = () => {
+    el.statusBadge.textContent = playbackMode === 'listen' ? 'Reading' : 'Speaking';
+  };
+  utterance.onend = () => {
+    if (runId !== speechRunId) return;
+    if (playbackMode === 'listen' && !playbackPaused) {
+      window.setTimeout(() => {
+        if (runId === speechRunId && playbackMode === 'listen' && !playbackPaused) nextSegment();
+      }, 120);
+    } else {
+      el.statusBadge.textContent = listening ? 'Listening' : 'Dictating';
+    }
+  };
   window.speechSynthesis.speak(utterance);
 }
 
 function startDictation() {
   currentIndex = 0;
-  el.statusBadge.textContent = 'Dictating';
+  el.statusBadge.textContent = playbackMode === 'listen' ? 'Reading' : 'Dictating';
   updateProgress();
-  highlightCurrentSegment();
   speakCurrent();
-  if (recognition) startListening();
+  if (recognition && playbackMode === 'dictate') startListening();
 }
 
 function nextSegment() {
@@ -290,12 +488,12 @@ function nextSegment() {
   if (currentIndex < segments.length - 1) {
     currentIndex++;
     updateProgress();
-    highlightCurrentSegment();
     speakCurrent();
   } else {
+    speechRunId++;
     window.speechSynthesis.cancel();
     el.statusBadge.textContent = 'Complete';
-    toast('Dictation complete');
+    toast(playbackMode === 'listen' ? 'Document finished' : 'Dictation complete');
   }
 }
 
@@ -303,15 +501,41 @@ function previousSegment() {
   if (currentIndex > 0) {
     currentIndex--;
     updateProgress();
-    highlightCurrentSegment();
     speakCurrent();
   }
 }
 
+function setPlaybackMode(mode) {
+  if (mode === playbackMode) return;
+  playbackMode = mode;
+  speechRunId++;
+  window.speechSynthesis.cancel();
+  playbackPaused = false;
+  if (listening && recognition) {
+    listening = false;
+    try { recognition.stop(); } catch {}
+    updateListeningUi();
+  }
+  el.dictateMode.classList.toggle('active', mode === 'dictate');
+  el.listenMode.classList.toggle('active', mode === 'listen');
+  el.dictateMode.setAttribute('aria-pressed', String(mode === 'dictate'));
+  el.listenMode.setAttribute('aria-pressed', String(mode === 'listen'));
+  el.modeTitle.textContent = mode === 'listen' ? 'Listen' : 'Dictation';
+  el.wordCountLabel.textContent = mode === 'listen' ? 'Listening follows sentences' : 'Words per section';
+  el.wordCountRange.disabled = mode === 'listen';
+  el.wordCountValue.disabled = mode === 'listen';
+  rebuildSegments();
+  updateProgress();
+  clearHighlights();
+  updatePauseButton();
+  if (segments.length) highlightCurrentSegment(false);
+}
+
 function updatePauseButton() {
+  const action = playbackMode === 'listen' ? 'reading' : 'dictation';
   el.pauseButton.classList.toggle('active', playbackPaused);
-  el.pauseButton.setAttribute('aria-label', playbackPaused ? 'Resume dictation' : 'Pause dictation');
-  el.pauseButton.title = playbackPaused ? 'Resume (Space)' : 'Pause (Space)';
+  el.pauseButton.setAttribute('aria-label', playbackPaused ? `Resume ${action}` : `Pause ${action}`);
+  el.pauseButton.title = playbackPaused ? `Resume ${action} (Space)` : `Pause ${action} (Space)`;
   el.pauseButton.innerHTML = playbackPaused
     ? '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>'
     : '<svg viewBox="0 0 24 24"><path d="M7 5h3v14H7zM14 5h3v14h-3z"/></svg>';
@@ -338,7 +562,6 @@ function resumeAtSection() {
   currentIndex = section - 1;
   playbackPaused = false;
   updateProgress();
-  highlightCurrentSegment();
   speakCurrent();
   toast(`Resumed at section ${section}`);
 }
@@ -479,6 +702,8 @@ el.dropZone.addEventListener('dragover', event => { event.preventDefault(); el.d
 el.dropZone.addEventListener('dragleave', () => el.dropZone.classList.remove('dragging'));
 el.dropZone.addEventListener('drop', event => { event.preventDefault(); el.dropZone.classList.remove('dragging'); loadPdf(event.dataTransfer.files[0]); });
 el.startButton.addEventListener('click', startDictation);
+el.dictateMode.addEventListener('click', () => setPlaybackMode('dictate'));
+el.listenMode.addEventListener('click', () => setPlaybackMode('listen'));
 el.nextButton.addEventListener('click', nextSegment);
 el.previousButton.addEventListener('click', previousSegment);
 el.repeatButton.addEventListener('click', speakCurrent);
@@ -575,15 +800,13 @@ document.querySelector('#zoomIn').addEventListener('click', async () => {
   if (!pdfDoc) return;
   zoom = Math.min(1.6, zoom + .1);
   el.zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
-  await renderAllPages();
-  highlightCurrentSegment();
+  await rebuildPageLayouts();
 });
 document.querySelector('#zoomOut').addEventListener('click', async () => {
   if (!pdfDoc) return;
   zoom = Math.max(.6, zoom - .1);
   el.zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
-  await renderAllPages();
-  highlightCurrentSegment();
+  await rebuildPageLayouts();
 });
 document.querySelector('#infoButton').addEventListener('click', () => document.querySelector('#modal').hidden = false);
 document.querySelector('#modalClose').addEventListener('click', () => document.querySelector('#modal').hidden = true);
